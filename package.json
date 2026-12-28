@@ -1,0 +1,20 @@
+{
+  "name": "sage-bot-link",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone WhatsApp pairing and SAGE1 session generator by Digital Dynamo Lab",
+  "main": "server.js",
+  "scripts": {"start": "node server.js", "dev": "node --watch server.js", "check": "node --check server.js"},
+  "engines": {"node": ">=20 <=24"},
+  "author": "Sage Dickson",
+  "license": "GPL-3.0-only",
+  "dependencies": {
+    "@whiskeysockets/baileys": "git+https://lyfe00011-admin@bitbucket.org/lyfe00011/baileys.git",
+    "@hapi/boom": "^10.0.1",
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
+    "qrcode": "^1.5.4",
+    "pino": "^8.21.0"
+  }
+}
