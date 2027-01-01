@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WhatsApp Session ID Generator</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <main class="container">
+    <h1>WhatsApp Session Vault</h1>
+    <p class="subtitle">Self-hosted pairing flow backed by encrypted SQLite.</p>
+
+    <section class="card">
+      <label for="apiKey">Your Workspace API Key (12+ chars)</label>
+      <input id="apiKey" type="password" placeholder="e.g. dev-workspace-key-123" />
+
+      <label for="phone">Phone Number (country code + digits, no +)</label>
+      <div class="row">
+        <input id="phone" type="text" placeholder="263771234567" />
+        <button id="startBtn" type="button">Start Pairing</button>
+        <button id="cancelBtn" type="button" class="secondary" disabled>Cancel</button>
+      </div>
+
+      <div class="status-box">
+        <div>Status: <strong id="status">idle</strong></div>
+        <div>Pairing Code: <code id="code">—</code></div>
+        <div>New Session ID: <code id="sessionId">—</code></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="row between">
+        <h2>Your Saved Sessions</h2>
+        <button id="refreshBtn" type="button" class="secondary">Refresh</button>
+      </div>
+      <ul id="sessionList" class="list"></ul>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>
