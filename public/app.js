@@ -68,19 +68,17 @@ startBtn.addEventListener("click", async () => {
   startBtn.disabled = true;
   cancelBtn.disabled = false;
 
-  // EventSource cannot send custom headers; pass key via query only if you adapt server.js,
-  // or keep this app behind a reverse proxy / cookie session for browser SSE.
-  eventSource = new EventSource(
-    `${data.streamUrl}?apiKey=${encodeURIComponent(apiKeyInput.value.trim())}`
-  );
-  // Note: server.js checks x-api-key header; swap to cookie/session auth for browser SSE.
+  eventSource = new EventSource(data.streamUrl);
+
   eventSource.addEventListener("status", (e) => {
     statusEl.textContent = JSON.parse(e.data).stage;
   });
+
   eventSource.addEventListener("pairing_code", (e) => {
     codeEl.textContent = JSON.parse(e.data).code;
     statusEl.textContent = "enter code on phone";
   });
+
   eventSource.addEventListener("paired", (e) => {
     sessionIdEl.textContent = JSON.parse(e.data).sessionId;
     statusEl.textContent = "paired & encrypted";
@@ -89,8 +87,17 @@ startBtn.addEventListener("click", async () => {
     cancelBtn.disabled = true;
     loadSessions();
   });
-  eventSource.addEventListener("error", () => {
-    statusEl.textContent = "stream closed or error";
+
+  eventSource.addEventListener("error", (e) => {
+    if (e.data) {
+      try {
+        statusEl.textContent = JSON.parse(e.data).message || "pairing error";
+      } catch {
+        statusEl.textContent = "stream closed or error";
+      }
+    } else {
+      statusEl.textContent = "stream closed or error";
+    }
     eventSource.close();
     startBtn.disabled = false;
     cancelBtn.disabled = true;
