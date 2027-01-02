@@ -1,62 +1,102 @@
+
 import express from 'express';
 import fs from 'fs';
 import pino from 'pino';
-import { makeWASocket, useMultiFileAuthState, makeCacheableSignalKeyStore, Browsers, jidNormalizedUser, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
-import { delay } from '@whiskeysockets/baileys';
+import {
+    makeWASocket,
+    useMultiFileAuthState,
+    makeCacheableSignalKeyStore,
+    Browsers,
+    jidNormalizedUser,
+    fetchLatestBaileysVersion
+} from '@whiskeysockets/baileys';
 import QRCode from 'qrcode';
-import qrcodeTerminal from 'qrcode-terminal';
+import zlib from 'zlib';
 
 const router = express.Router();
 
-// Function to remove files or directories
-function removeFile(FilePath) {
+function removeFile(filePath) {
     try {
-        if (!fs.existsSync(FilePath)) return false;
-        fs.rmSync(FilePath, { recursive: true, force: true });
+        if (!fs.existsSync(filePath)) return false;
+        fs.rmSync(filePath, { recursive: true, force: true });
         return true;
-    } catch (e) {
-        console.error('Error removing file:', e);
+    } catch (error) {
+        console.error('Error removing file:', error);
         return false;
     }
 }
 
+// Convert the complete Baileys authentication folder
+// into the SAGE1 format expected by Sage-Bot V4.
+async function createSageSession(authDirectory) {
+    const entries = await fs.promises.readdir(authDirectory, {
+        withFileTypes: true
+    });
+
+    const files = {};
+
+    for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+
+        const filePath = `${authDirectory}/${entry.name}`;
+        const content = await fs.promises.readFile(filePath);
+
+        files[entry.name] = content.toString('base64');
+    }
+
+    if (!files['creds.json']) {
+        throw new Error('Session export failed: creds.json not found');
+    }
+
+    if (Object.keys(files).length < 2) {
+        throw new Error('Session export incomplete: authentication key files not found');
+    }
+
+    const payload = Buffer.from(
+        JSON.stringify({ version: 1, files }),
+        'utf8'
+    );
+
+    return 'SAGE1:' + zlib.gzipSync(payload, {
+        level: 9
+    }).toString('base64url');
+}
+
 router.get('/', async (req, res) => {
-    // Generate unique session for each request to avoid conflicts
-    const sessionId = Date.now().toString() + Math.random().toString(36).substr(2, 9);
+    const sessionId =
+        Date.now().toString() +
+        Math.random().toString(36).substr(2, 9);
+
     const dirs = `./qr_sessions/session_${sessionId}`;
 
-    // Ensure qr_sessions directory exists
     if (!fs.existsSync('./qr_sessions')) {
         fs.mkdirSync('./qr_sessions', { recursive: true });
     }
 
     async function initiateSession() {
-        // ✅ PERMANENT FIX: Create the session folder before anything
-        if (!fs.existsSync(dirs)) fs.mkdirSync(dirs, { recursive: true });
+        if (!fs.existsSync(dirs)) {
+            fs.mkdirSync(dirs, { recursive: true });
+        }
 
         const { state, saveCreds } = await useMultiFileAuthState(dirs);
 
         try {
-            const { version, isLatest } = await fetchLatestBaileysVersion();
-            
+            const { version } = await fetchLatestBaileysVersion();
+
             let qrGenerated = false;
             let responseSent = false;
+            let sessionDelivered = false;
+            let reconnectAttempts = 0;
+            const maxReconnectAttempts = 3;
 
-            // QR Code handling logic
             const handleQRCode = async (qr) => {
                 if (qrGenerated || responseSent) return;
-                
+
                 qrGenerated = true;
-                console.log('🟢 QR Code Generated! Scan it with your WhatsApp app.');
-                console.log('📋 Instructions:');
-                console.log('1. Open WhatsApp on your phone');
-                console.log('2. Go to Settings > Linked Devices');
-                console.log('3. Tap "Link a Device"');
-                console.log('4. Scan the QR code below');
-                // Display QR in terminal
-                //qrcodeTerminal.generate(qr, { small: true });
+
+                console.log('QR Code generated. Scan it with WhatsApp.');
+
                 try {
-                    // Generate QR code as data URL
                     const qrDataURL = await QRCode.toDataURL(qr, {
                         errorCorrectionLevel: 'M',
                         type: 'image/png',
@@ -70,179 +110,218 @@ router.get('/', async (req, res) => {
 
                     if (!responseSent) {
                         responseSent = true;
-                        console.log('QR Code generated successfully');
-                        await res.send({ 
-                            qr: qrDataURL, 
-                            message: 'QR Code Generated! Scan it with your WhatsApp app.',
+
+                        await res.send({
+                            qr: qrDataURL,
+                            message: 'QR Code Generated! Scan it with WhatsApp.',
                             instructions: [
                                 '1. Open WhatsApp on your phone',
                                 '2. Go to Settings > Linked Devices',
-                                '3. Tap "Link a Device"',
+                                '3. Tap Link a Device',
                                 '4. Scan the QR code above'
                             ]
                         });
                     }
-                } catch (qrError) {
-                    console.error('Error generating QR code:', qrError);
+                } catch (error) {
+                    console.error('QR generation error:', error);
+
                     if (!responseSent) {
                         responseSent = true;
-                        res.status(500).send({ code: 'Failed to generate QR code' });
+                        res.status(500).send({
+                            code: 'Failed to generate QR code'
+                        });
                     }
                 }
             };
 
-            // Improved Baileys socket configuration
             const socketConfig = {
                 version,
                 logger: pino({ level: 'silent' }),
-                browser: Browsers.windows('Chrome'), // Using Browsers enum for better compatibility
+                browser: Browsers.windows('Chrome'),
                 auth: {
                     creds: state.creds,
-                    keys: makeCacheableSignalKeyStore(state.keys, pino({ level: "fatal" }).child({ level: "fatal" })),
+                    keys: makeCacheableSignalKeyStore(
+                        state.keys,
+                        pino({ level: 'fatal' })
+                    )
                 },
-                markOnlineOnConnect: false, // Disable to reduce connection issues
-                generateHighQualityLinkPreview: false, // Disable to reduce connection issues
-                defaultQueryTimeoutMs: 60000, // Increase timeout
-                connectTimeoutMs: 60000, // Increase connection timeout
-                keepAliveIntervalMs: 30000, // Keep connection alive
-                retryRequestDelayMs: 250, // Retry delay
-                maxRetries: 5, // Maximum retries
+                markOnlineOnConnect: false,
+                generateHighQualityLinkPreview: false,
+                defaultQueryTimeoutMs: 60000,
+                connectTimeoutMs: 60000,
+                keepAliveIntervalMs: 30000,
+                retryRequestDelayMs: 250,
+                maxRetries: 5
             };
 
-            // Create socket and bind events
             let sock = makeWASocket(socketConfig);
-            let reconnectAttempts = 0;
-            const maxReconnectAttempts = 3;
 
-            // Connection event handler function
             const handleConnectionUpdate = async (update) => {
                 const { connection, lastDisconnect, qr } = update;
-                console.log(`🔄 Connection update: ${connection || 'undefined'}`);
+
+                console.log(
+                    `Connection update: ${connection || 'undefined'}`
+                );
 
                 if (qr && !qrGenerated) {
                     await handleQRCode(qr);
                 }
 
-                if (connection === 'open') {
-                    console.log('✅ Connected successfully!');
-                    console.log('💾 Session saved to:', dirs);
-                    reconnectAttempts = 0; // Reset reconnect attempts on successful connection
-                    
+                if (connection === 'open' && !sessionDelivered) {
+                    console.log('WhatsApp connected successfully!');
+
                     try {
-                        
-                        
-                        // Read the session file
-                        const sessionKnight = fs.readFileSync(dirs + '/creds.json');
-                        
-                        // Get the user's JID from the session
-                        const userJid = Object.keys(sock.authState.creds.me || {}).length > 0 
-                            ? jidNormalizedUser(sock.authState.creds.me.id) 
+                        // Allow the latest credentials to be written.
+                        await new Promise(resolve => setTimeout(resolve, 1500));
+
+                        await saveCreds();
+
+                        const sageSession = await createSageSession(dirs);
+
+                        const meId = sock.authState?.creds?.me?.id;
+                        const userJid = meId
+                            ? jidNormalizedUser(meId)
                             : null;
-                            
-                        if (userJid) {
-                            // Send session file to user
-                            await sock.sendMessage(userJid, {
-                                document: sessionKnight,
-                                mimetype: 'application/json',
-                                fileName: 'creds.json'
-                            });
-                            console.log("📄 Session file sent successfully to", userJid);
-                            
-                            // Send video thumbnail with caption
-                            await sock.sendMessage(userJid, {
-                                image: { url: 'https://img.youtube.com/vi/-oz_u1iMgf8/maxresdefault.jpg' },
-                                caption: `🎬 *SAGE-BOT V4*\n\n⚡ WhatsApp connection successfully established.\nPowered by Digital Dynamo Lab`
-                            });
-                            console.log("🎬 Video guide sent successfully");
-                            
-                            // Send warning message
-                            await sock.sendMessage(userJid, {
-                                text: `⚠️Do not share this file with anybody⚠️\n 
-┌┤✑  Thanks for using SAGE-BOT V4
-│└────────────┈ ⳹        
-│©2027 Sage Dickson · Digital Dynamo Lab 
-└─────────────────┈ ⳹\n\n`
-                            });
-                        } else {
-                            console.log("❌ Could not determine user JID to send session file");
+
+                        if (!userJid) {
+                            throw new Error(
+                                'Could not determine linked WhatsApp account'
+                            );
                         }
+
+                        await sock.sendMessage(userJid, {
+                            document: Buffer.from(sageSession, 'utf8'),
+                            mimetype: 'text/plain',
+                            fileName: 'SAGE-BOT-V4-SESSION.txt',
+                            caption:
+                                '🔐 *SAGE-BOT V4 SESSION*\n\n' +
+                                'Copy the complete contents of this file into ' +
+                                'the SESSION setting of your Sage-Bot V4 deployment.\n\n' +
+                                'Never share this file with anyone.'
+                        });
+
+                        sessionDelivered = true;
+
+                        console.log(
+                            'Complete SAGE1 session delivered to:',
+                            userJid
+                        );
+
+                        await sock.sendMessage(userJid, {
+                            text:
+                                '✅ *SAGE-BOT V4 CONNECTION SUCCESSFUL*\n\n' +
+                                'Your session file has been generated.\n' +
+                                'Powered by Digital Dynamo Lab.'
+                        });
+
+                        await sock.sendMessage(userJid, {
+                            text:
+                                '⚠️ *SECURITY WARNING*\n\n' +
+                                'Never share your session file. ' +
+                                'Anyone with it may gain access to your WhatsApp account.\n\n' +
+                                'Created by Sage Dickson · Digital Dynamo Lab.'
+                        });
+
                     } catch (error) {
-                        console.error("Error sending session file:", error);
+                        console.error(
+                            'Session creation or delivery failed:',
+                            error
+                        );
                     }
-                    
-                    // Clean up session after successful connection and sending files
-                    setTimeout(() => {
-                        console.log('🧹 Cleaning up session...');
-                        const deleted = removeFile(dirs);
-                        if (deleted) {
-                            console.log('✅ Session cleaned up successfully');
-                        } else {
-                            console.log('❌ Failed to clean up session folder');
-                        }
-                    }, 15000); // Wait 15 seconds before cleanup to ensure messages are sent
+
+                    if (sessionDelivered) {
+                        setTimeout(() => {
+                            console.log('Cleaning temporary QR session files...');
+                            removeFile(dirs);
+                        }, 15000);
+                    } else {
+                        console.error(
+                            'Session files retained because delivery failed:',
+                            dirs
+                        );
+                    }
                 }
 
                 if (connection === 'close') {
-                    console.log('❌ Connection closed');
+                    console.log('WhatsApp connection closed.');
+
                     if (lastDisconnect?.error) {
-                        console.log('❗ Last Disconnect Error:', lastDisconnect.error);
+                        console.log(
+                            'Disconnect error:',
+                            lastDisconnect.error
+                        );
                     }
-                    
-                    const statusCode = lastDisconnect?.error?.output?.statusCode;
-                    
-                    // Handle specific error codes
+
+                    const statusCode =
+                        lastDisconnect?.error?.output?.statusCode;
+
                     if (statusCode === 401) {
-                        console.log('🔐 Logged out - need new QR code');
+                        console.log('Logged out. A new QR code is required.');
                         removeFile(dirs);
-                    } else if (statusCode === 515 || statusCode === 503) {
-                        console.log(`🔄 Stream error (${statusCode}) - attempting to reconnect...`);
+                    } else if (
+                        statusCode === 515 ||
+                        statusCode === 503
+                    ) {
                         reconnectAttempts++;
-                        
+
                         if (reconnectAttempts <= maxReconnectAttempts) {
-                            console.log(`🔄 Reconnect attempt ${reconnectAttempts}/${maxReconnectAttempts}`);
-                            // Wait a bit before reconnecting
+                            console.log(
+                                `Reconnect attempt ${reconnectAttempts}/${maxReconnectAttempts}`
+                            );
+
                             setTimeout(() => {
                                 try {
                                     sock = makeWASocket(socketConfig);
-                                    sock.ev.on('connection.update', handleConnectionUpdate);
+                                    sock.ev.on(
+                                        'connection.update',
+                                        handleConnectionUpdate
+                                    );
                                     sock.ev.on('creds.update', saveCreds);
-                                } catch (err) {
-                                    console.error('Failed to reconnect:', err);
+                                } catch (error) {
+                                    console.error(
+                                        'Reconnect failed:',
+                                        error
+                                    );
                                 }
                             }, 2000);
                         } else {
-                            console.log('❌ Max reconnect attempts reached');
+                            console.error('Maximum reconnect attempts reached.');
+
                             if (!responseSent) {
                                 responseSent = true;
-                                res.status(503).send({ code: 'Connection failed after multiple attempts' });
+                                res.status(503).send({
+                                    code: 'Connection failed after multiple attempts'
+                                });
                             }
                         }
-                    } else {
-                        console.log('🔄 Connection lost - attempting to reconnect...');
-                        // Let it reconnect automatically
                     }
                 }
             };
 
-            // Bind the event handler
             sock.ev.on('connection.update', handleConnectionUpdate);
-
             sock.ev.on('creds.update', saveCreds);
 
-            // Set a timeout to clean up if no QR is generated
             setTimeout(() => {
                 if (!responseSent) {
                     responseSent = true;
-                    res.status(408).send({ code: 'QR generation timeout' });
+
+                    res.status(408).send({
+                        code: 'QR generation timeout'
+                    });
+
                     removeFile(dirs);
                 }
-            }, 30000); // 30 second timeout
+            }, 30000);
 
-        } catch (err) {
-            console.error('Error initializing session:', err);
+        } catch (error) {
+            console.error('Error initializing session:', error);
+
             if (!res.headersSent) {
-                res.status(503).send({ code: 'Service Unavailable' });
+                res.status(503).send({
+                    code: 'Service Unavailable'
+                });
             }
+
             removeFile(dirs);
         }
     }
@@ -250,21 +329,25 @@ router.get('/', async (req, res) => {
     await initiateSession();
 });
 
-// Global uncaught exception handler
-process.on('uncaughtException', (err) => {
-    let e = String(err);
-    if (e.includes("conflict")) return;
-    if (e.includes("not-authorized")) return;
-    if (e.includes("Socket connection timeout")) return;
-    if (e.includes("rate-overlimit")) return;
-    if (e.includes("Connection Closed")) return;
-    if (e.includes("Timed Out")) return;
-    if (e.includes("Value not found")) return;
-    if (e.includes("Stream Errored")) return;
-    if (e.includes("Stream Errored (restart required)")) return;
-    if (e.includes("statusCode: 515")) return;
-    if (e.includes("statusCode: 503")) return;
-    console.log('Caught exception: ', err);
+process.on('uncaughtException', (error) => {
+    const message = String(error);
+
+    const ignoredErrors = [
+        'conflict',
+        'not-authorized',
+        'Socket connection timeout',
+        'rate-overlimit',
+        'Connection Closed',
+        'Timed Out',
+        'Value not found',
+        'Stream Errored',
+        'statusCode: 515',
+        'statusCode: 503'
+    ];
+
+    if (ignoredErrors.some(item => message.includes(item))) return;
+
+    console.log('Caught exception:', error);
 });
 
 export default router;
